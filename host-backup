@@ -1,0 +1,409 @@
+#!/bin/sh
+#
+# List, create, and restore host backups held in S3 under
+# backup/<host>/<UTC-timestamp>/, driving the on-host
+# create-host-backup / restore-host-backup scripts over SSH.
+#
+# 20260614  Kimmo Suominen
+#
+
+#
+# Copyright (c) 2026 Kimmo Suominen
+# All rights reserved.
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions
+# are met:
+#
+# 1. Redistributions of source code must retain the above copyright
+#    notice, this list of conditions and the following disclaimer.
+#
+# 2. Redistributions in binary form must reproduce the above copyright
+#    notice, this list of conditions and the following disclaimer
+#    in the documentation and/or other materials provided with the
+#    distribution.
+#
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+# A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+# HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+# SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+# LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+# DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+# THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+# (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+# OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+#
+
+PATH="${HOME}/bin/share:${HOME}/.local/bin"
+PATH="${PATH}":/usr/local/bin:/opt/local/bin:/usr/pkg/bin:/bin:/usr/bin
+export PATH
+
+PROG="${0##*/}"
+
+AWS_DEFAULT_OUTPUT=json
+export AWS_DEFAULT_OUTPUT
+
+###############################################################################
+
+die()
+{
+    echo "${PROG}: ${*}" 1>&2
+    exit 1
+}
+
+message()
+{
+    if ! ${quiet}
+    then
+	echo "${PROG}: ${*}" 1>&2
+    fi
+}
+
+usage()
+{
+    cat <<EOF
+Usage:	${PROG}    [-hqv] [-b bucket] [-p profile] [-m maxage] host
+	${PROG} -c [-hqv] [-b bucket] [-p profile] host
+	${PROG} -r [-hqv] [-b bucket] [-p profile] [-t timestamp] host
+
+Manage host backups stored in S3 under backup/<host>/<timestamp>/.
+
+host is both the SSH destination and the S3 prefix segment, so it must
+be the host's short name (e.g. agora), matching what the on-host
+scripts write under.
+
+The default form lists the available backup sets, oldest first, with
+an age column; the newest is marked. Create (-c) and restore (-r)
+forward temporary backup-operator credentials over SSH to the on-host
+create-host-backup / restore-host-backup scripts. Restore selects a
+set with fzf (or -t), and re-confirms by full timestamp before acting.
+
+Modes:
+
+    -c	Create a new backup on the host.
+    -r	Restore the host from a backup set.
+
+Options:
+
+    -b	Bucket holding the backups (host_backup_bucket in the rc file).
+    -h	Show this help.
+    -m	With the list form, exit non-zero if the newest set is
+	older than maxage (e.g. 2h, 30m, 1d) -- the pre-rebuild gate.
+    -p	AWS profile (overrides AWS_PROFILE; host_backup_profile in rc).
+    -q	Quiet. Suppress progress messages.
+    -t	Restore this exact timestamp instead of selecting one.
+    -v	Verbose. Print each remote command before it runs.
+
+Configuration is read from ~/.cloud-tools.rc:
+
+    host_backup_bucket	Optional. Bucket holding backup/<host>/...
+    host_backup_profile	Optional. AWS profile to assume (e.g. the
+			role-chaining tt.website.bo).
+    host_backup_region	Optional. Region for the on-host aws calls.
+    host_backup_sbin	Optional. Dir of the on-host scripts
+			(default /usr/local/sbin).
+EOF
+}
+
+###############################################################################
+
+set -e
+set -u
+
+mode=list
+quiet=false
+verbose=false
+maxage=
+timestamp=
+
+host_backup_bucket=
+host_backup_profile=
+host_backup_region=
+host_backup_sbin=
+
+# shellcheck source=/dev/null
+. "${HOME}/.cloud-tools.rc"
+
+bucket="${host_backup_bucket:-}"
+region="${host_backup_region:-}"
+
+# Invoke the on-host scripts by full path: /usr/local/sbin is not on a
+# non-root user's PATH under a non-login ssh session, and this matches
+# the sudoers Cmnd_Alias.
+sbin="${host_backup_sbin:-/usr/local/sbin}"
+
+case "${host_backup_profile:-}" in
+'') ;;
+*)  export AWS_PROFILE="${host_backup_profile}";;
+esac
+
+while getopts b:chm:p:qrt:v opt
+do
+    case "${opt}" in
+    b)	bucket="${OPTARG}";;
+    c)	mode=create;;
+    h)	usage; exit 0;;
+    m)	maxage="${OPTARG}";;
+    p)	export AWS_PROFILE="${OPTARG}";;
+    q)	quiet=true;;
+    r)	mode=restore;;
+    t)	timestamp="${OPTARG}";;
+    v)	verbose=true;;
+    *)	usage 1>&2; exit 2;;
+    esac
+done
+shift $((${OPTIND} - 1))
+
+if [ ${#} -ne 1 ]
+then
+    usage 1>&2
+    exit 2
+fi
+
+host="${1}"
+
+[ -n "${bucket}" ] || die 'no bucket: set host_backup_bucket in ~/.cloud-tools.rc or use -b'
+command -v aws > /dev/null || die 'aws is required'
+
+case "${region}" in
+'') region=$(aws configure get region 2>/dev/null || true);;
+esac
+
+###############################################################################
+
+# Convert a YYYYMMDDTHHMMSSZ timestamp to display / epoch forms. GNU
+# date does not parse the basic ISO form, so insert separators first.
+ts_iso()
+{
+    printf '%s\n' "${1}" |
+    sed -E 's/^(....)(..)(..)T(..)(..)(..)Z$/\1-\2-\3 \4:\5:\6 UTC/'
+}
+
+ts_when()
+{
+    printf '%s\n' "${1}" |
+    sed -E 's/^(....)(..)(..)T(..)(..)(..)Z$/\1-\2-\3 \4:\5/'
+}
+
+# Seconds since the epoch for a timestamp. GNU date takes -d; BSD and
+# macOS date take -j -f and parse the compact form directly.
+ts_epoch()
+{
+    date -u -d "$(ts_iso "${1}")" +%s 2>/dev/null ||
+    date -ju -f '%Y%m%dT%H%M%SZ' "${1}" +%s
+}
+
+human_age()
+{
+    local s
+    s="${1}"
+    if [ "${s}" -ge 86400 ]
+    then
+	printf '%dd %dh\n' "$((s / 86400))" "$(((s % 86400) / 3600))"
+    elif [ "${s}" -ge 3600 ]
+    then
+	printf '%dh %dm\n' "$((s / 3600))" "$(((s % 3600) / 60))"
+    elif [ "${s}" -ge 60 ]
+    then
+	printf '%dm\n' "$((s / 60))"
+    else
+	printf '%ds\n' "${s}"
+    fi
+}
+
+# Human-readable byte count (IEC). Portable: avoids GNU numfmt.
+human_size()
+{
+    awk -v b="${1}" '
+	BEGIN {
+	    split("B KiB MiB GiB TiB PiB", u, " ")
+	    i = 1
+	    while (b >= 1024 && i < 6)
+	    {
+		b /= 1024
+		i++
+	    }
+	    if (i == 1)
+		printf "%d %s\n", b, u[i]
+	    else
+		printf "%.1f %s\n", b, u[i]
+	}
+    '
+}
+
+parse_duration()
+{
+    local d n u
+    d="${1}"
+    n=$(printf '%s\n' "${d}" | sed -E 's/[a-zA-Z]+$//')
+    u=$(printf '%s\n' "${d}" | sed -E 's/^[0-9]+//')
+    case "${n}" in
+    ''|*[!0-9]*)	die "bad duration: ${d}";;
+    esac
+    case "${u}" in
+    s|'')	echo "${n}";;
+    m)		echo "$((n * 60))";;
+    h)		echo "$((n * 3600))";;
+    d)		echo "$((n * 86400))";;
+    *)		die "bad duration unit: ${d}";;
+    esac
+}
+
+# Emit "<ts> <bytes> <count>" per backup set, oldest first.
+list_raw()
+{
+    aws s3api list-objects-v2 \
+	--bucket "${bucket}" \
+	--prefix "backup/${host}/" \
+	--query 'Contents[].[Key,Size]' \
+	--output text 2>/dev/null |
+    awk '
+	{
+	    n = split($1, p, "/")
+	    ts = p[3]
+	    if (ts == "" || n < 4) next
+	    size[ts] += $2
+	    count[ts]++
+	}
+	END {
+	    for (t in size) printf "%s %d %d\n", t, size[t], count[t]
+	}
+    ' |
+    sort
+}
+
+newest_ts()
+{
+    printf '%s\n' "${1}" | tail -n 1 | awk '{print $1}'
+}
+
+# Validate a timestamp shape before it reaches an S3 key or the host.
+valid_ts()
+{
+    case "${1}" in
+    [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z)
+	return 0;;
+    esac
+    return 1
+}
+
+# Materialize forwardable credentials from the configured profile and
+# run the given remote command over SSH with them in the environment.
+remote()
+{
+    local creds
+
+    # Capture before eval: `eval "$(failing-cmd)"` would eval an empty
+    # string and exit 0, swallowing the failure.
+    creds=$(aws configure export-credentials --format env) ||
+    die 'could not export credentials (is the profile configured?)'
+    eval "${creds}"
+
+    if [ -n "${region}" ]
+    then
+	AWS_DEFAULT_REGION="${region}"
+	export AWS_DEFAULT_REGION
+    fi
+
+    if ${verbose}
+    then
+	echo + ssh "${host}" "${@}" 1>&2
+    fi
+
+    ssh \
+	-o SendEnv=AWS_ACCESS_KEY_ID \
+	-o SendEnv=AWS_SECRET_ACCESS_KEY \
+	-o SendEnv=AWS_SESSION_TOKEN \
+	-o SendEnv=AWS_DEFAULT_REGION \
+	"${host}" "${@}"
+}
+
+do_list()
+{
+    local sets newest now i ts size count when age hsize mark
+
+    sets=$(list_raw)
+    if [ -z "${sets}" ]
+    then
+	message "no backups for ${host}"
+	return 0
+    fi
+
+    newest=$(newest_ts "${sets}")
+    now=$(date -u +%s)
+
+    printf '%-3s %-19s %-9s %-10s\n' '#' 'WHEN (UTC)' 'AGE' 'SIZE'
+    i=0
+    printf '%s\n' "${sets}" |
+    while read -r ts size count
+    do
+	i=$((i + 1))
+	when=$(ts_when "${ts}")
+	age=$(human_age "$((now - $(ts_epoch "${ts}")))")
+	hsize=$(human_size "${size}")
+	mark=''
+	[ "${ts}" = "${newest}" ] && mark='  <- latest'
+	printf '%-3d %-19s %-9s %-10s%s\n' "${i}" "${when}" "${age}" "${hsize}" "${mark}"
+    done
+
+    if [ -n "${maxage}" ]
+    then
+	if [ "$((now - $(ts_epoch "${newest}")))" -gt "$(parse_duration "${maxage}")" ]
+	then
+	    die "newest backup (${newest}) is older than ${maxage}"
+	fi
+	message "newest backup ${newest} is within ${maxage}"
+    fi
+}
+
+do_create()
+{
+    local ts
+
+    message "creating backup on ${host}"
+    # create-host-backup prints only the timestamp on stdout (all
+    # progress goes to stderr); valid_ts guards against any stray line.
+    ts=$(remote "${sbin}/create-host-backup")
+    valid_ts "${ts}" || die "host returned an unexpected timestamp: ${ts}"
+    message "created ${ts}"
+    printf '%s\n' "${ts}"
+}
+
+do_restore()
+{
+    local sets ts reply
+
+    if [ -n "${timestamp}" ]
+    then
+	ts="${timestamp}"
+    else
+	sets=$(list_raw)
+	[ -n "${sets}" ] || die "no backups for ${host}"
+	command -v fzf > /dev/null ||
+	die 'fzf not found; pick a set with -t <timestamp>'
+	ts=$(
+	    printf '%s\n' "${sets}" |
+	    awk '{print $1}' |
+	    fzf --tac --prompt="restore ${host} @ "
+	)
+    fi
+
+    [ -n "${ts}" ] || die 'no timestamp selected'
+    valid_ts "${ts}" || die "not a YYYYMMDDTHHMMSSZ timestamp: ${ts}"
+
+    printf 'Restore %s from %s? Re-type the timestamp to confirm: ' \
+	"${host}" "${ts}" 1>&2
+    read -r reply
+    [ "${reply}" = "${ts}" ] || die 'confirmation did not match; aborting'
+
+    message "restoring ${host} from ${ts}"
+    remote "${sbin}/restore-host-backup" "${ts}"
+}
+
+case "${mode}" in
+list)		do_list;;
+create)		do_create;;
+restore)	do_restore;;
+esac
