@@ -46,6 +46,10 @@ PROG="${0##*/}"
 AWS_DEFAULT_OUTPUT=json
 export AWS_DEFAULT_OUTPUT
 
+# Minimum AWS CLI version that returns the account State field; the
+# older Status field is retired on 2026-09-09.
+AWS_MIN_VERSION=2.29.0
+
 die()
 {
     echo "${PROG}: ${@}" 1>&2
@@ -61,11 +65,46 @@ List member accounts of the organization.
 EOF
 }
 
+check_aws_version()
+{
+    local version
+
+    version="$(
+	aws --version 2>&1 \
+	| sed -n 's|^aws-cli/\([0-9][0-9.]*\).*|\1|p'
+    )"
+    if [ -z "${version}" ]
+    then
+	die 'Cannot determine the AWS CLI version'
+    fi
+    awk -v have="${version}" -v want="${AWS_MIN_VERSION}" '
+	BEGIN {
+	    nh = split(have, h, ".")
+	    nw = split(want, w, ".")
+	    n = (nh > nw ? nh : nw)
+	    for (i = 1; i <= n; i++) {
+		hi = (i <= nh ? h[i] + 0 : 0)
+		wi = (i <= nw ? w[i] + 0 : 0)
+		if (hi > wi) exit 0
+		if (hi < wi) exit 1
+	    }
+	    exit 0
+	}
+    ' ||
+    die "AWS CLI ${AWS_MIN_VERSION} or later is required to read the" \
+	"account State field (found ${version})"
+}
+
 if [ ${#} -ne 0 ]
 then
     usage 1>&2
     exit 1
 fi
+
+command -v aws > /dev/null || die 'aws is required'
+command -v jq > /dev/null || die 'jq is required'
+
+check_aws_version
 
 aws organizations list-accounts \
 | jq -r '
@@ -73,7 +112,7 @@ aws organizations list-accounts \
     | map({
 	"id": .Id,
 	"name": .Name,
-	"status": .Status,
+	"state": .State,
 	"how": .JoinedMethod,
 	"when":
 	  .JoinedTimestamp
@@ -86,6 +125,6 @@ aws organizations list-accounts \
     | .[]
 ' \
 | sed '1 i\
-ID,NAME,STATUS,HOW,WHEN
+ID,NAME,STATE,HOW,WHEN
 ' \
 | column -s, -t
