@@ -1,0 +1,260 @@
+#!/bin/sh
+#
+# List EC2 information across all organization accounts
+#
+# 20260629  Kimmo Suominen
+#
+###############################################################################
+#
+# Copyright (c) 2026 Kimmo Suominen
+# All rights reserved.
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions
+# are met:
+#
+# 1. Redistributions of source code must retain the above copyright
+#    notice, this list of conditions and the following disclaimer.
+#
+# 2. Redistributions in binary form must reproduce the above copyright
+#    notice, this list of conditions and the following disclaimer
+#    in the documentation and/or other materials provided with the
+#    distribution.
+#
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+# A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+# HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+# SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+# LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+# DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+# THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+# (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+# OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+#
+###############################################################################
+
+set -eu
+
+PATH="${HOME}/bin/share:${HOME}/.local/bin"
+PATH="${PATH}":/usr/local/bin:/opt/local/bin:/usr/pkg/bin:/bin:/usr/bin
+export PATH
+
+PROG="${0##*/}"
+
+AWS_DEFAULT_OUTPUT=json
+export AWS_DEFAULT_OUTPUT
+
+# Minimum AWS CLI version that returns the account State field; the
+# older Status field is retired on 2026-09-09.
+AWS_MIN_VERSION=2.29.0
+
+die()
+{
+    echo "${PROG}: ${@}" 1>&2
+    exit 1
+}
+
+usage()
+{
+    cat <<EOF
+Usage:	${PROG} [-p profile] [-r role] [-R region] instances
+	${PROG} [-p profile] [-r role] [-R region] reservations
+	${PROG} [-p profile] [-r role] savings-plans
+
+List EC2 instances or reservations, or Savings Plans, across every
+active account in the AWS organization. Accounts are discovered
+with the AWS Organizations API; each non-management account is queried
+by assuming a cross-account role. Use list-aws-accounts to see which
+accounts are covered.
+
+Savings Plans are a global (non-regional) service, so -R has no effect
+on the savings-plans command.
+
+Options:
+-p	Initial profile to reach Organizations and assume the
+	cross-account role (sets AWS_PROFILE)
+-r	Cross-account role to assume (default from ~/.cloud-tools.rc,
+	otherwise OrganizationAccountAccessRole)
+-R	Override the AWS region to query (instances, reservations)
+EOF
+}
+
+check_aws_version()
+{
+    local version
+
+    version="$(
+	aws --version 2>&1 \
+	| sed -n 's|^aws-cli/\([0-9][0-9.]*\).*|\1|p'
+    )"
+    if [ -z "${version}" ]
+    then
+	die 'Cannot determine the AWS CLI version'
+    fi
+    awk -v have="${version}" -v want="${AWS_MIN_VERSION}" '
+	BEGIN {
+	    nh = split(have, h, ".")
+	    nw = split(want, w, ".")
+	    n = (nh > nw ? nh : nw)
+	    for (i = 1; i <= n; i++) {
+		hi = (i <= nh ? h[i] + 0 : 0)
+		wi = (i <= nw ? w[i] + 0 : 0)
+		if (hi > wi) exit 0
+		if (hi < wi) exit 1
+	    }
+	    exit 0
+	}
+    ' ||
+    die "AWS CLI ${AWS_MIN_VERSION} or later is required to read the" \
+	"account State field (found ${version})"
+}
+
+run_in_account()
+{
+    local account
+    account="${1}"
+    shift
+
+    if [ "${account}" = "${own_account}" ]
+    then
+	aws ${regionoverride:+--region "${regionoverride}"} "${@}"
+    else
+	aws-session -q -a "${account}" -r "${role}" \
+	    aws ${regionoverride:+--region "${regionoverride}"} "${@}"
+    fi
+}
+
+list_accounts()
+{
+    aws organizations list-accounts |
+    jq -r '
+	.Accounts[]
+	| select(.State == "ACTIVE")
+	| [.Id, .Name]
+	| join("\t")
+    '
+}
+
+role=OrganizationAccountAccessRole
+regionoverride=
+opt_role=
+opt_region=
+
+while getopts hp:R:r: opt
+do
+    case "${opt}" in
+    h)	usage; exit 0;;
+    p)	export AWS_PROFILE="${OPTARG}";;
+    R)	opt_region="${OPTARG}";;
+    r)	opt_role="${OPTARG}";;
+    *)	usage 1>&2; exit 2;;
+    esac
+done
+shift $((${OPTIND} - 1))
+
+if [ ${#} -ne 1 ]
+then
+    usage 1>&2
+    exit 2
+fi
+
+# Source config only now that -p has set AWS_PROFILE, so the per-org
+# include keyed on "${AWS_PROFILE%%.*}" resolves the right org. Then let
+# -r/-R win over whatever the config (or the built-in default) provided.
+. "${HOME}/.cloud-tools.rc"
+
+role="${opt_role:-${role}}"
+regionoverride="${opt_region:-${regionoverride}}"
+
+# Join the values of a row with the column separator, the account
+# name first.  Account names and tag values are free text, some of it
+# written in other accounts: the separator and any control characters
+# in them are replaced.
+row_def='
+    def row:
+	[$account] + .
+	| map(. // "" | tostring | gsub("[[:cntrl:]|]"; "?"))
+	| join("|");
+'
+
+case "${1}" in
+instances)
+    command='ec2 describe-instances'
+    query='
+	.Reservations[].Instances[]
+	| [ .InstanceId,
+	    ((.Tags // []) | map(select(.Key == "Name")) | .[0].Value // "-"),
+	    .InstanceType,
+	    .State.Name,
+	    .Placement.AvailabilityZone
+	  ]
+	| row
+    '
+    header='INSTANCE|NAME|TYPE|STATE|AZ'
+    ;;
+reservations)
+    command='ec2 describe-reserved-instances'
+    query='
+	.ReservedInstances[]
+	| [ .InstanceType,
+	    (.InstanceCount | tostring),
+	    .State,
+	    .Scope,
+	    .End
+	  ]
+	| row
+    '
+    header='TYPE|COUNT|STATE|SCOPE|END'
+    ;;
+savings-plans)
+    command='savingsplans describe-savings-plans'
+    query='
+	.savingsPlans[]
+	| [ .savingsPlanType,
+	    .savingsPlanId,
+	    .state,
+	    .commitment,
+	    .paymentOption,
+	    ((.start // "") | split("T")[0]),
+	    ((.end // "") | split("T")[0])
+	  ]
+	| row
+    '
+    header='TYPE|ID|STATE|HOURLY|PAYMENT|START|END'
+    ;;
+*)
+    {
+	echo "${PROG}: Unknown command: ${1}"
+	echo
+	usage
+    } 1>&2
+    exit 2
+    ;;
+esac
+
+command -v aws > /dev/null || die 'aws is required'
+command -v aws-session > /dev/null || die 'aws-session is required'
+command -v jq > /dev/null || die 'jq is required'
+
+check_aws_version
+
+own_account="$(aws sts get-caller-identity | jq -r .Account)"
+[ -n "${own_account}" ] || die 'Cannot determine caller identity!'
+
+accounts="$(list_accounts)"
+[ -n "${accounts}" ] ||
+    die 'No active accounts found; check the profile and permissions'
+
+printf '%s\n' "${accounts}" |
+while IFS='	' read -r account name
+do
+    run_in_account "${account}" ${command} |
+    jq -r --arg account "${name}" "${row_def}${query}" |
+    sort
+done |
+sed '1i \
+ACCOUNT|'"${header}"'
+' |
+column -s'|' -t
