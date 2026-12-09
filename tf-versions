@@ -1,0 +1,326 @@
+#!/bin/sh
+#
+# List the Terraform providers installed under a directory tree:
+# versions, release and installation dates, latest version available.
+#
+# 20261209  Kimmo Suominen
+#
+
+#
+# Copyright (c) 2026 Kimmo Suominen
+# All rights reserved.
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions
+# are met:
+#
+# 1. Redistributions of source code must retain the above copyright
+#    notice, this list of conditions and the following disclaimer.
+#
+# 2. Redistributions in binary form must reproduce the above copyright
+#    notice, this list of conditions and the following disclaimer
+#    in the documentation and/or other materials provided with the
+#    distribution.
+#
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+# A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+# HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+# SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+# LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+# DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+# THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+# (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+# OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+#
+
+
+# local is supported by both NetBSD sh and dash, the portability targets.
+# shellcheck disable=SC3043
+
+set -eu
+
+PATH="${HOME}/bin/share:${HOME}/.local/bin"
+PATH="${PATH}":/usr/local/bin:/opt/local/bin:/usr/pkg/bin:/bin:/usr/bin
+export PATH
+
+PROG="${0##*/}"
+
+# The only registry asked for release dates: published_at is its own
+# addition, not part of the provider registry protocol.
+REGISTRY=registry.terraform.io
+
+TAB=$(printf '\t')
+
+###############################################################################
+
+die()
+{
+    echo "${PROG}: ${*}" 1>&2
+    exit 1
+}
+
+warn()
+{
+    echo "${PROG}: ${*}" 1>&2
+}
+
+# Print the modification date of a file in local time, following a
+# symlink.  GNU and FreeBSD date take a file for -r; NetBSD and
+# OpenBSD date take only seconds there and fail, leaving it to their
+# stat.
+file_date()
+{
+    date -r "${1}" +%Y-%m-%d 2> /dev/null ||
+    stat -L -f %Sm -t %Y-%m-%d "${1}"
+}
+
+# Print what the registry knows about namespace/type[/version].
+fetch()
+{
+    curl -fsS --connect-timeout 5 --max-time 20 \
+	"https://${REGISTRY}/v1/providers/${1}" < /dev/null
+}
+
+# Print the release date of a provider version, or "-".
+released()
+{
+    local json date
+    if json=$(fetch "${1}/${2}") &&
+	date=$(
+	    printf '%s\n' "${json}" |
+	    jq -er '.published_at[0:10]' 2> /dev/null
+	)
+    then
+	echo "${date}"
+    else
+	warn "cannot look up the release date of ${1} ${2}"
+	echo -
+    fi
+}
+
+# Print the latest version of a provider with its release date,
+# or "-".
+available()
+{
+    local json latest
+    if json=$(fetch "${1}") &&
+	latest=$(
+	    printf '%s\n' "${json}" |
+	    jq -er '
+		select(.version != null and .published_at != null)
+		| "\(.version) (\(.published_at[0:10]))"
+	    ' 2> /dev/null
+	)
+    then
+	echo "${latest}"
+    else
+	warn "cannot look up the latest version of ${1}"
+	echo -
+    fi
+}
+
+###############################################################################
+
+usage()
+{
+    cat <<EOF
+Usage:	${PROG} [-hn] dir ...
+
+List the Terraform providers installed under each dir, one line per
+provider and version: its release date, the earliest and the latest
+date a copy of it was installed, and the latest version available.
+
+Providers are looked for in the .terraform directories that
+"terraform init" creates.  The installation dates are the
+modification times of the provider binaries, in local time.  The
+release date and the latest version are asked from ${REGISTRY}
+(dates in UTC); they are "-" for a provider from any other registry.
+
+There is no default dir, as searching a large tree can be expensive.
+
+Options:
+
+    -h	Show this help.
+    -n	No network.  Skip the registry lookups.
+EOF
+}
+
+###############################################################################
+
+nonet=
+
+while getopts hn opt
+do
+    case "${opt}" in
+    h)	usage; exit 0;;
+    n)	nonet=true;;
+    *)	usage 1>&2; exit 2;;
+    esac
+done
+shift $((OPTIND - 1))
+
+if [ ${#} -lt 1 ]
+then
+    usage 1>&2
+    exit 2
+fi
+
+for dir in "${@}"
+do
+    if [ ! -d "${dir}" ]
+    then
+	die "not a directory: ${dir}"
+    fi
+done
+
+# Dependency checks.
+command -v column > /dev/null ||
+die 'column is required'
+if ! ${nonet:-false}
+then
+    command -v curl > /dev/null ||
+    die 'curl is required'
+    command -v jq > /dev/null ||
+    die 'jq is required'
+fi
+
+# A trap that only cleaned up would let the script carry on after
+# the signal, so the signals exit and the EXIT trap cleans up.
+tmp=$(mktemp -d)
+trap 'rm -rf "${tmp}"' EXIT
+trap 'exit 1' INT TERM HUP
+
+# Find the .terraform directories without descending into them: the
+# providers are at a fixed depth inside, and a glob reaches them even
+# when a plugin cache has made the platform directory a symlink.  Any
+# file type will do for the name, as .terraform itself may be a
+# symlink as well.
+for dir in "${@}"
+do
+    # BSD find matches -name against the operand as it was typed, so
+    # a trailing slash would hide an operand that is a .terraform.
+    while :
+    do
+	case "${dir}" in
+	?*/) dir="${dir%/}";;
+	*)   break;;
+	esac
+    done
+
+    # Keep find from reading the operand as an option or an operator.
+    case "${dir}" in
+    /*) ;;
+    *)  dir="./${dir}";;
+    esac
+
+    find -H "${dir}" \
+	-name .git -prune -o \
+	-name .terraform -prune -print ||
+    warn "could not search all of ${dir}"
+done > "${tmp}/tfdirs"
+
+# One record per installed binary: name, version, date, and the
+# registry lookup key (namespace/type, or "-" for no lookups).
+: > "${tmp}/installed"
+while IFS= read -r tfdir
+do
+    # A glob finds nothing in what it cannot read, and says nothing.
+    if [ ! -r "${tfdir}" ] || [ ! -x "${tfdir}" ]
+    then
+	warn "cannot read ${tfdir}"
+	continue
+    fi
+
+    for bin in "${tfdir}"/providers/*/*/*/*/*/terraform-provider-*
+    do
+	# An unmatched glob is left as it was written.
+	if [ ! -f "${bin}" ]
+	then
+	    continue
+	fi
+
+	# .../<host>/<namespace>/<type>/<version>/<platform>/<binary>
+	rest="${bin%/*/*}"
+	version="${rest##*/}"
+	rest="${rest%/*}"
+	type="${rest##*/}"
+	rest="${rest%/*}"
+	namespace="${rest##*/}"
+	rest="${rest%/*}"
+	host="${rest##*/}"
+
+	if [ "${host}" = "${REGISTRY}" ]
+	then
+	    name="${namespace}/${type}"
+	    key="${name}"
+	else
+	    name="${host}/${namespace}/${type}"
+	    key=-
+	fi
+
+	date=$(file_date "${bin}") ||
+	die "cannot read the date of ${bin}"
+
+	printf '%s\t%s\t%s\t%s\n' \
+	    "${name}" "${version}" "${date}" "${key}" >> "${tmp}/installed"
+    done
+done < "${tmp}/tfdirs"
+
+if [ ! -s "${tmp}/installed" ]
+then
+    warn "no installed providers under ${*}"
+    exit 0
+fi
+
+# Reduce to one record per name and version with the first and the
+# last date.  The numeric version parts lead the way for sort and
+# are dropped again after it.
+awk -F "${TAB}" -v OFS="${TAB}" '
+    {
+	id = $1 FS $2
+	if (!(id in first) || $3 < first[id])
+	    first[id] = $3
+	if (!(id in last) || $3 > last[id])
+	    last[id] = $3
+	key[id] = $4
+    }
+    END {
+	for (id in first) {
+	    split(id, f, FS)
+	    split(f[2], v, ".")
+	    print f[1], v[1] + 0, v[2] + 0, v[3] + 0, \
+		f[2], first[id], last[id], key[id]
+	}
+    }
+' "${tmp}/installed" |
+LC_ALL=C sort -t "${TAB}" -k 1,1 -k 2,2n -k 3,3n -k 4,4n -k 5,5 |
+cut -f 1,5- > "${tmp}/summary"
+
+{
+    printf 'PROVIDER\tVERSION\tRELEASED\tEARLIEST\tLATEST\tAVAILABLE\n'
+
+    # The records of a provider are adjacent, so remembering the
+    # previous answer is enough to ask for its latest version once.
+    asked=
+    while IFS="${TAB}" read -r name version first last key
+    do
+	date=-
+	latest=-
+	if ! ${nonet:-false} && [ "${key}" != - ]
+	then
+	    date=$(released "${key}" "${version}")
+	    if [ "${key}" != "${asked}" ]
+	    then
+		answer=$(available "${key}")
+		asked="${key}"
+	    fi
+	    latest="${answer}"
+	fi
+	printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+	    "${name}" "${version}" "${date}" \
+	    "${first}" "${last}" "${latest}"
+    done < "${tmp}/summary"
+} |
+column -s "${TAB}" -t

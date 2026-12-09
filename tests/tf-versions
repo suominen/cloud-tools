@@ -1,0 +1,527 @@
+#!/bin/sh
+#
+# Test tf-versions against a fabricated tree of .terraform
+# directories, with curl replaced by a stub.
+#
+# 20261209  Kimmo Suominen
+#
+
+# local is supported by both NetBSD sh and dash, the portability targets.
+# shellcheck disable=SC3043
+
+set -eu
+
+PATH=/usr/local/bin:/opt/local/bin:/usr/pkg/bin:/bin:/usr/bin
+export PATH
+
+# A CDPATH would make cd print the directory it found.
+unset CDPATH
+
+PROG="${0##*/}"
+
+# Installation dates are printed in local time.  The zone is ahead of
+# UTC and one fixture is stamped just after midnight, so that a date
+# taken in UTC would be a day early.
+TZ=EET-2
+export TZ
+
+die()
+{
+    echo "${PROG}: ${*}" 1>&2
+    exit 1
+}
+
+usage()
+{
+    cat <<EOF
+Usage:	${PROG} [-h]
+
+Test the tf-versions script in the parent directory.  Prints one
+"ok" line per passed check and stops at the first failed one.
+EOF
+}
+
+while getopts h opt
+do
+    case "${opt}" in
+    h)	usage; exit 0;;
+    *)	usage 1>&2; exit 2;;
+    esac
+done
+shift $((OPTIND - 1))
+
+if [ ${#} -ne 0 ]
+then
+    usage 1>&2
+    exit 2
+fi
+
+top=$(cd "$(dirname "${0}")/.." && pwd)
+SCRIPT="${top}/tf-versions"
+
+if [ ! -x "${SCRIPT}" ]
+then
+    die "not executable: ${SCRIPT}"
+fi
+
+# The script needs these as well, but could not say so in a way the
+# checks below would report clearly.
+command -v column > /dev/null ||
+die 'column is required'
+command -v jq > /dev/null ||
+die 'jq is required'
+
+# A trap that only cleaned up would let the script carry on after
+# the signal, so the signals exit and the EXIT trap cleans up.
+tmp=$(mktemp -d)
+trap 'rm -rf "${tmp}"' EXIT
+trap 'exit 1' INT TERM HUP
+
+###############################################################################
+#
+# Helpers
+#
+
+pass()
+{
+    echo "ok - ${*}"
+}
+
+fail()
+{
+    local f
+    echo "not ok - ${*}" 1>&2
+    for f in out err curl.log
+    do
+	echo "--- ${f}" 1>&2
+	cat "${tmp}/${f}" 1>&2
+    done
+    exit 1
+}
+
+# Run the script with the stub curl first on its PATH: the script
+# builds its PATH from HOME.  Leaves the exit status in rc.  Should
+# the script ever stop looking there first, the lookups would reach
+# the real registry and check_urls would fail.
+run()
+{
+    : > "${tmp}/curl.log"
+    rc=0
+    HOME="${tmp}/home" "${SCRIPT}" "${@}" \
+	> "${tmp}/out" 2> "${tmp}/err" < /dev/null ||
+    rc=${?}
+}
+
+check_rc()
+{
+    if [ "${rc}" -ne "${1}" ]
+    then
+	fail "${2}: exit status ${rc}, expected ${1}"
+    fi
+}
+
+check_empty()
+{
+    if [ -s "${tmp}/${1}" ]
+    then
+	fail "${2}: ${1} is not empty"
+    fi
+}
+
+check_grep()
+{
+    if ! grep -q -e "${1}" "${tmp}/${2}"
+    then
+	fail "${3}: no \"${1}\" in ${2}"
+    fi
+}
+
+# Compare stdout with the table in ${tmp}/expected.  Column padding
+# is squeezed first: its width is the business of column(1).
+check_table()
+{
+    sed -e 's/  */ /g' -e 's/ *$//' "${tmp}/out" > "${tmp}/actual"
+    if ! cmp -s "${tmp}/expected" "${tmp}/actual"
+    then
+	diff "${tmp}/expected" "${tmp}/actual" 1>&2 || :
+	fail "${1}: unexpected table"
+    fi
+}
+
+# Compare the URLs the stub curl was asked for with ${tmp}/urls.
+check_urls()
+{
+    LC_ALL=C sort "${tmp}/urls" > "${tmp}/urls.expected"
+    LC_ALL=C sort "${tmp}/curl.log" > "${tmp}/urls.actual"
+    if ! cmp -s "${tmp}/urls.expected" "${tmp}/urls.actual"
+    then
+	diff "${tmp}/urls.expected" "${tmp}/urls.actual" 1>&2 || :
+	fail "${1}: unexpected registry requests"
+    fi
+}
+
+# install_provider stack host namespace type version stamp [platform]
+#
+# Only the modification time of the binary is set to the stamp: its
+# access time, and both times of the license file a real provider
+# ships next to it, stay at today.
+install_provider()
+{
+    local dir
+    dir="${1}/.terraform/providers/${2}/${3}/${4}/${5}/${7:-linux_amd64}"
+
+    mkdir -p "${dir}"
+    : > "${dir}/LICENSE.txt"
+    : > "${dir}/terraform-provider-${4}_v${5}_x5"
+    touch -m -t "${6}" "${dir}/terraform-provider-${4}_v${5}_x5"
+}
+
+###############################################################################
+#
+# Fixtures
+#
+
+REGISTRY=registry.terraform.io
+
+# tree1: three stacks.  aws 6.44.0 is installed in all of them, and
+# for two platforms in the first.
+install_provider "${tmp}/tree1/stack-a" \
+    "${REGISTRY}" hashicorp aws 6.44.0 202605150030
+install_provider "${tmp}/tree1/stack-a" \
+    "${REGISTRY}" hashicorp aws 6.44.0 202606011200 darwin_arm64
+install_provider "${tmp}/tree1/stack-a" \
+    example.com acme widget 1.2.3 202603041200
+install_provider "${tmp}/tree1/stack-b" \
+    "${REGISTRY}" hashicorp aws 6.44.0 202610311200
+install_provider "${tmp}/tree1/stack-b" \
+    "${REGISTRY}" hashicorp aws 6.9.0 202601021200
+install_provider "${tmp}/tree1/stack-b" \
+    "${REGISTRY}" hashicorp archive 2.8.0 202605231200
+install_provider "${tmp}/tree1/stack-b" \
+    "${REGISTRY}" hashicorp local 2.9.0 202605231200
+install_provider "${tmp}/tree1/stack-b" \
+    "${REGISTRY}" hashicorp null 3.3.0 202605231200
+install_provider "${tmp}/tree1/stack c" \
+    "${REGISTRY}" hashicorp archive 2.8.1 202610311200
+install_provider "${tmp}/tree1/stack c" \
+    "${REGISTRY}" hashicorp aws 6.44.0 202607221200
+
+# A provider installed through a plugin cache: the platform directory
+# is a symlink out of the tree.
+mkdir -p "${tmp}/cache/cloudinit"
+: > "${tmp}/cache/cloudinit/terraform-provider-cloudinit_v2.4.0_x5"
+touch -m -t 202605231200 \
+    "${tmp}/cache/cloudinit/terraform-provider-cloudinit_v2.4.0_x5"
+dir="${tmp}/tree1/stack-b/.terraform/providers/${REGISTRY}"
+dir="${dir}/hashicorp/cloudinit/2.4.0"
+mkdir -p "${dir}"
+ln -s ../../../../../../../../cache/cloudinit "${dir}/linux_amd64"
+
+# Things that are not installed providers.
+mkdir -p "${tmp}/tree1/stack-a/.terraform/modules"
+echo '{}' > "${tmp}/tree1/stack-a/.terraform/modules/modules.json"
+dir="${tmp}/tree1/stack-a/.terraform/modules"
+: > "${dir}/terraform-provider-decoy_v9.9.9_x5"
+: > "${tmp}/tree1/stack-a/terraform-provider-decoy_v9.9.9_x5"
+dir="${tmp}/tree1/decoy/providers/${REGISTRY}/hashicorp/decoy/9.9.9"
+mkdir -p "${dir}/linux_amd64"
+: > "${dir}/linux_amd64/terraform-provider-decoy_v9.9.9_x5"
+install_provider "${tmp}/tree1/.git/modules/sub" \
+    "${REGISTRY}" hashicorp gitdecoy 1.0.0 202601011200
+
+# tree2: widens both ends of the tree1 date ranges.
+install_provider "${tmp}/tree2/stack" \
+    "${REGISTRY}" hashicorp aws 6.44.0 202611301200
+install_provider "${tmp}/tree2/stack" \
+    "${REGISTRY}" hashicorp null 3.3.0 202602011200
+
+# tree3: nothing installed.
+mkdir -p "${tmp}/tree3/stack"
+: > "${tmp}/tree3/stack/main.tf"
+
+# "tree 4": a name with a space in it, to be given as a relative path.
+install_provider "${tmp}/tree 4/stack" \
+    "${REGISTRY}" hashicorp aws 6.44.0 202608011200
+
+# "!": a name that find would take for one of its operators.
+install_provider "${tmp}/!/stack" \
+    "${REGISTRY}" hashicorp aws 6.44.0 202608011200
+
+# tree5: the .terraform directory is a symlink.
+mkdir -p "${tmp}/tree5/stack"
+ln -s '../../tree 4/stack/.terraform' "${tmp}/tree5/stack/.terraform"
+
+# tree6: the .terraform directory cannot be read.  The mode is put
+# back after the check, to let the cleanup remove it.
+install_provider "${tmp}/tree6/stack" \
+    "${REGISTRY}" hashicorp aws 6.44.0 202608011200
+
+# The stub curl.  It logs the URL it was asked for, and answers what
+# the registry would, except that
+#   - the latest-version request for archive fails,
+#   - the release-date request for null 3.3.0 answers no JSON, and
+#   - both requests for local answer JSON without the fields.
+TF_VERSIONS_TEST_LOG="${tmp}/curl.log"
+export TF_VERSIONS_TEST_LOG
+
+mkdir -p "${tmp}/home/bin/share"
+cat > "${tmp}/home/bin/share/curl" <<'EOF'
+#!/bin/sh
+
+set -eu
+
+url=
+for arg in "${@}"
+do
+    case "${arg}" in
+    https://*) url="${arg}";;
+    esac
+done
+
+echo "${url}" >> "${TF_VERSIONS_TEST_LOG}"
+
+answer()
+{
+    printf '{"version":"%s","published_at":"%s"}\n' "${1}" "${2}"
+}
+
+case "${url#https://registry.terraform.io/v1/providers/hashicorp/}" in
+archive)
+    echo 'curl: (22) The requested URL returned error: 500' 1>&2
+    exit 22
+    ;;
+archive/2.8.0)
+    answer 2.8.0 2026-05-13T08:40:54Z
+    ;;
+archive/2.8.1)
+    answer 2.8.1 2026-09-11T15:16:52Z
+    ;;
+aws)
+    answer 6.75.0 2026-12-03T20:04:31Z
+    ;;
+aws/6.9.0)
+    answer 6.9.0 2025-08-14T23:59:59Z
+    ;;
+aws/6.44.0)
+    answer 6.44.0 2026-05-06T21:11:44Z
+    ;;
+cloudinit)
+    answer 2.4.1 2026-09-11T15:17:17Z
+    ;;
+cloudinit/2.4.0)
+    answer 2.4.0 2026-05-13T08:44:26Z
+    ;;
+local | local/2.9.0)
+    echo '{"errors":["Not Found"]}'
+    ;;
+null)
+    answer 3.3.2 2026-09-10T15:58:55Z
+    ;;
+null/3.3.0)
+    echo '<html>Service Unavailable</html>'
+    ;;
+*)
+    echo "stub curl: unexpected URL: ${url}" 1>&2
+    exit 99
+    ;;
+esac
+EOF
+chmod +x "${tmp}/home/bin/share/curl"
+
+###############################################################################
+#
+# Usage errors
+#
+
+name='no operands'
+run
+check_rc 2 "${name}"
+check_empty out "${name}"
+check_grep '^Usage:' err "${name}"
+pass "${name}"
+
+name='no operands after -n'
+run -n
+check_rc 2 "${name}"
+check_empty out "${name}"
+check_grep '^Usage:' err "${name}"
+pass "${name}"
+
+name='unknown option'
+run -x "${tmp}/tree1"
+check_rc 2 "${name}"
+check_empty out "${name}"
+check_grep '^Usage:' err "${name}"
+pass "${name}"
+
+name='help'
+run -h
+check_rc 0 "${name}"
+check_grep '^Usage:' out "${name}"
+check_empty err "${name}"
+pass "${name}"
+
+name='operand is not a directory'
+run -n "${tmp}/tree1" "${tmp}/tree3/stack/main.tf"
+check_rc 1 "${name}"
+check_empty out "${name}"
+check_grep 'main\.tf' err "${name}"
+pass "${name}"
+
+name='operand does not exist'
+run -n "${tmp}/nonexistent"
+check_rc 1 "${name}"
+check_empty out "${name}"
+check_grep 'nonexistent' err "${name}"
+pass "${name}"
+
+###############################################################################
+#
+# Tables
+#
+
+name='one tree, no network'
+cat > "${tmp}/expected" <<'EOF'
+PROVIDER VERSION RELEASED EARLIEST LATEST AVAILABLE
+example.com/acme/widget 1.2.3 - 2026-03-04 2026-03-04 -
+hashicorp/archive 2.8.0 - 2026-05-23 2026-05-23 -
+hashicorp/archive 2.8.1 - 2026-10-31 2026-10-31 -
+hashicorp/aws 6.9.0 - 2026-01-02 2026-01-02 -
+hashicorp/aws 6.44.0 - 2026-05-15 2026-10-31 -
+hashicorp/cloudinit 2.4.0 - 2026-05-23 2026-05-23 -
+hashicorp/local 2.9.0 - 2026-05-23 2026-05-23 -
+hashicorp/null 3.3.0 - 2026-05-23 2026-05-23 -
+EOF
+: > "${tmp}/urls"
+run -n "${tmp}/tree1"
+check_rc 0 "${name}"
+check_table "${name}"
+check_urls "${name}"
+check_empty err "${name}"
+pass "${name}"
+
+name='two trees, no network'
+cat > "${tmp}/expected" <<'EOF'
+PROVIDER VERSION RELEASED EARLIEST LATEST AVAILABLE
+example.com/acme/widget 1.2.3 - 2026-03-04 2026-03-04 -
+hashicorp/archive 2.8.0 - 2026-05-23 2026-05-23 -
+hashicorp/archive 2.8.1 - 2026-10-31 2026-10-31 -
+hashicorp/aws 6.9.0 - 2026-01-02 2026-01-02 -
+hashicorp/aws 6.44.0 - 2026-05-15 2026-11-30 -
+hashicorp/cloudinit 2.4.0 - 2026-05-23 2026-05-23 -
+hashicorp/local 2.9.0 - 2026-05-23 2026-05-23 -
+hashicorp/null 3.3.0 - 2026-02-01 2026-05-23 -
+EOF
+run -n "${tmp}/tree1" "${tmp}/tree2"
+check_rc 0 "${name}"
+check_table "${name}"
+check_urls "${name}"
+check_empty err "${name}"
+pass "${name}"
+
+name='one tree, with the registry'
+cat > "${tmp}/expected" <<'EOF'
+PROVIDER VERSION RELEASED EARLIEST LATEST AVAILABLE
+example.com/acme/widget 1.2.3 - 2026-03-04 2026-03-04 -
+hashicorp/archive 2.8.0 2026-05-13 2026-05-23 2026-05-23 -
+hashicorp/archive 2.8.1 2026-09-11 2026-10-31 2026-10-31 -
+hashicorp/aws 6.9.0 2025-08-14 2026-01-02 2026-01-02 6.75.0 (2026-12-03)
+hashicorp/aws 6.44.0 2026-05-06 2026-05-15 2026-10-31 6.75.0 (2026-12-03)
+hashicorp/cloudinit 2.4.0 2026-05-13 2026-05-23 2026-05-23 2.4.1 (2026-09-11)
+hashicorp/local 2.9.0 - 2026-05-23 2026-05-23 -
+hashicorp/null 3.3.0 - 2026-05-23 2026-05-23 3.3.2 (2026-09-10)
+EOF
+cat > "${tmp}/urls" <<'EOF'
+https://registry.terraform.io/v1/providers/hashicorp/archive
+https://registry.terraform.io/v1/providers/hashicorp/archive/2.8.0
+https://registry.terraform.io/v1/providers/hashicorp/archive/2.8.1
+https://registry.terraform.io/v1/providers/hashicorp/aws
+https://registry.terraform.io/v1/providers/hashicorp/aws/6.9.0
+https://registry.terraform.io/v1/providers/hashicorp/aws/6.44.0
+https://registry.terraform.io/v1/providers/hashicorp/cloudinit
+https://registry.terraform.io/v1/providers/hashicorp/cloudinit/2.4.0
+https://registry.terraform.io/v1/providers/hashicorp/local
+https://registry.terraform.io/v1/providers/hashicorp/local/2.9.0
+https://registry.terraform.io/v1/providers/hashicorp/null
+https://registry.terraform.io/v1/providers/hashicorp/null/3.3.0
+EOF
+run "${tmp}/tree1"
+check_rc 0 "${name}"
+check_table "${name}"
+check_urls "${name}"
+check_grep 'latest version of hashicorp/archive' err "${name}"
+check_grep 'latest version of hashicorp/local' err "${name}"
+check_grep 'release date of hashicorp/local 2\.9\.0' err "${name}"
+check_grep 'release date of hashicorp/null 3\.3\.0' err "${name}"
+pass "${name}"
+
+name='the table is aligned'
+if ! awk '
+    NR == 1 { want = index($0, "VERSION"); next }
+    index($0, $2) != want { bad = 1 }
+    END { exit(want == 0 || NR < 2 || bad) }
+' "${tmp}/out"
+then
+    fail "${name}: VERSION column is ragged"
+fi
+pass "${name}"
+
+name='nothing installed'
+: > "${tmp}/urls"
+run "${tmp}/tree3"
+check_rc 0 "${name}"
+check_empty out "${name}"
+check_urls "${name}"
+check_grep 'tree3' err "${name}"
+pass "${name}"
+
+name='relative operand with a space'
+cat > "${tmp}/expected" <<'EOF'
+PROVIDER VERSION RELEASED EARLIEST LATEST AVAILABLE
+hashicorp/aws 6.44.0 - 2026-08-01 2026-08-01 -
+EOF
+cd "${tmp}"
+run -n 'tree 4'
+check_rc 0 "${name}"
+check_table "${name}"
+check_empty err "${name}"
+pass "${name}"
+
+# The remaining operands all lead to that same single provider.
+
+name='operand is a .terraform directory, with a trailing slash'
+run -n 'tree 4/stack/.terraform/'
+check_rc 0 "${name}"
+check_table "${name}"
+check_empty err "${name}"
+pass "${name}"
+
+name='operand named like a find operator'
+run -n '!'
+check_rc 0 "${name}"
+check_table "${name}"
+check_empty err "${name}"
+pass "${name}"
+
+name='symlinked .terraform directory'
+run -n tree5
+check_rc 0 "${name}"
+check_table "${name}"
+check_empty err "${name}"
+pass "${name}"
+
+name='unreadable .terraform directory'
+if [ "$(id -u)" -eq 0 ]
+then
+    echo "skipped - ${name}: running as root"
+else
+    chmod 000 tree6/stack/.terraform
+    run -n tree6 'tree 4'
+    chmod 700 tree6/stack/.terraform
+    check_rc 0 "${name}"
+    check_table "${name}"
+    check_grep 'tree6/stack/\.terraform' err "${name}"
+    pass "${name}"
+fi
+
+echo 'all tests passed'
