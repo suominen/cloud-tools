@@ -1,0 +1,402 @@
+#!/bin/sh
+#
+# Test list-aws-compute with aws replaced by a stub: the account state
+# must come from the State field, or from the older Status field when
+# the AWS CLI does not return State.
+#
+# 20261210  Kimmo Suominen
+#
+
+# local is supported by both NetBSD sh and dash, the portability targets.
+# shellcheck disable=SC3043
+
+set -eu
+
+PATH=/usr/local/bin:/opt/local/bin:/usr/pkg/bin:/bin:/usr/bin
+export PATH
+
+# A CDPATH would make cd print the directory it found.
+unset CDPATH
+
+PROG="${0##*/}"
+
+die()
+{
+    echo "${PROG}: ${*}" 1>&2
+    exit 1
+}
+
+usage()
+{
+    cat <<EOF
+Usage:	${PROG} [-h]
+
+Test the list-aws-compute script in the parent directory.  Prints one
+"ok" line per passed check and stops at the first failed one.
+EOF
+}
+
+while getopts h opt
+do
+    case "${opt}" in
+    h)	usage; exit 0;;
+    *)	usage 1>&2; exit 2;;
+    esac
+done
+shift $((OPTIND - 1))
+
+if [ ${#} -ne 0 ]
+then
+    usage 1>&2
+    exit 2
+fi
+
+top=$(cd "$(dirname "${0}")/.." && pwd)
+SCRIPT="${top}/list-aws-compute"
+
+if [ ! -x "${SCRIPT}" ]
+then
+    die "not executable: ${SCRIPT}"
+fi
+
+# The script needs these as well, but could not say so in a way the
+# checks below would report clearly.
+command -v column > /dev/null ||
+die 'column is required'
+command -v jq > /dev/null ||
+die 'jq is required'
+
+# A trap that only cleaned up would let the script carry on after
+# the signal, so the signals exit and the EXIT trap cleans up.
+tmp=$(mktemp -d)
+trap 'rm -rf "${tmp}"' EXIT
+trap 'exit 1' INT TERM HUP
+
+# Should the script ever get past the stub to the real aws, leave
+# that one without a profile, credentials or metadata service.
+unset AWS_PROFILE AWS_DEFAULT_PROFILE AWS_ACCESS_KEY_ID \
+    AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+
+###############################################################################
+#
+# Helpers
+#
+
+pass()
+{
+    echo "ok - ${*}"
+}
+
+fail()
+{
+    local f
+    echo "not ok - ${*}" 1>&2
+    for f in out err aws.log
+    do
+	echo "--- ${f}" 1>&2
+	cat "${tmp}/${f}" 1>&2
+    done
+    exit 1
+}
+
+# Run the script with the stubs first on its PATH: the script builds
+# its PATH from HOME.  The first argument is the AWS CLI version the
+# stub reports, the second the accounts fixture it answers with.
+# Leaves the exit status in rc.
+run()
+{
+    local accounts version
+    version="${1}"
+    accounts="${2}"
+    shift 2
+
+    : > "${tmp}/aws.log"
+    rc=0
+    HOME="${tmp}/home" \
+    AWS_CONFIG_FILE=/dev/null \
+    AWS_SHARED_CREDENTIALS_FILE=/dev/null \
+    AWS_EC2_METADATA_DISABLED=true \
+    TEST_LOG="${tmp}/aws.log" \
+    TEST_AWS_VERSION="${version}" \
+    TEST_ACCOUNTS="${tmp}/${accounts}.json" \
+    "${SCRIPT}" "${@}" > "${tmp}/out" 2> "${tmp}/err" < /dev/null ||
+    rc=${?}
+}
+
+check_rc()
+{
+    if [ "${rc}" -ne "${1}" ]
+    then
+	fail "${2}: exit status ${rc}, expected ${1}"
+    fi
+}
+
+check_empty()
+{
+    if [ -s "${tmp}/${1}" ]
+    then
+	fail "${2}: ${1} is not empty"
+    fi
+}
+
+check_grep()
+{
+    if ! grep -q -e "${1}" "${tmp}/${2}"
+    then
+	fail "${3}: no \"${1}\" in ${2}"
+    fi
+}
+
+check_no_grep()
+{
+    if grep -q -e "${1}" "${tmp}/${2}"
+    then
+	fail "${3}: unexpected \"${1}\" in ${2}"
+    fi
+}
+
+# Compare stdout with the table in ${tmp}/expected.  Column padding
+# is squeezed first: its width is the business of column(1).
+check_table()
+{
+    sed -e 's/  */ /g' -e 's/ *$//' "${tmp}/out" > "${tmp}/actual"
+    if ! cmp -s "${tmp}/expected" "${tmp}/actual"
+    then
+	diff "${tmp}/expected" "${tmp}/actual" 1>&2 || :
+	fail "${1}: unexpected table"
+    fi
+}
+
+###############################################################################
+#
+# Fixtures
+#
+
+# Write an accounts fixture.  The arguments after the name say which
+# state fields to include.  The third account is closing: State says
+# so, while the older Status still calls it active, so the two fields
+# can be told apart.
+accounts()
+{
+    local f file state status
+    file="${tmp}/${1}.json"
+    state=false
+    status=false
+    shift
+    for f
+    do
+	case "${f}" in
+	State)  state=true;;
+	Status) status=true;;
+	esac
+    done
+
+    jq -n --argjson state "${state}" --argjson status "${status}" '
+	def account($id; $name; $st; $ss; $when):
+	    { Id: $id, Name: $name, JoinedMethod: "CREATED",
+	      JoinedTimestamp: $when }
+	    + (if $state then { State: $st } else {} end)
+	    + (if $status then { Status: $ss } else {} end);
+	{ Accounts: [
+	    account("111111111111"; "Main"; "ACTIVE"; "ACTIVE";
+		"2024-01-02T03:04:05.678000+00:00"),
+	    account("222222222222"; "Website"; "ACTIVE"; "ACTIVE";
+		"2024-02-03T04:05:06.789000+00:00"),
+	    account("333333333333"; "Old"; "PENDING_CLOSURE"; "ACTIVE";
+		"2024-03-04T05:06:07.890000+00:00"),
+	    account("444444444444"; "Gone"; "SUSPENDED"; "SUSPENDED";
+		"2024-04-05T06:07:08.901000+00:00")
+	] }
+    ' > "${file}"
+}
+
+mkdir -p "${tmp}/home/bin/share"
+: > "${tmp}/home/.cloud-tools.rc"
+
+cat > "${tmp}/home/bin/share/aws" <<'EOF'
+#!/bin/sh
+echo "aws ${*}" >> "${TEST_LOG}"
+case "${*}" in
+--version)
+    echo "aws-cli/${TEST_AWS_VERSION} Python/3.13.5 Linux/6.12 source/x86_64"
+    ;;
+'organizations list-accounts')
+    cat "${TEST_ACCOUNTS}"
+    ;;
+'sts get-caller-identity')
+    echo '{"Account": "111111111111"}'
+    ;;
+'ec2 describe-instances')
+    cat <<'EOJ'
+{"Reservations": [{"Instances": [{
+    "InstanceId": "i-0123456789abcdef0",
+    "Tags": [{"Key": "Name", "Value": "web"}],
+    "InstanceType": "t3.micro",
+    "State": {"Name": "running"},
+    "Placement": {"AvailabilityZone": "eu-north-1a"}
+}]}]}
+EOJ
+    ;;
+*)
+    echo "stub aws: unexpected arguments: ${*}" 1>&2
+    exit 1
+    ;;
+esac
+EOF
+
+# Called as: aws-session -q -a account -r role command ...
+cat > "${tmp}/home/bin/share/aws-session" <<'EOF'
+#!/bin/sh
+echo "aws-session ${*}" >> "${TEST_LOG}"
+shift 5
+exec "${@}"
+EOF
+
+chmod +x "${tmp}/home/bin/share/aws" "${tmp}/home/bin/share/aws-session"
+
+accounts both State Status
+accounts state State
+accounts status Status
+accounts neither
+
+# One account without either field among accounts that have State.
+jq 'del(.Accounts[1].State)' "${tmp}/state.json" > "${tmp}/mixed.json"
+
+# An aws that succeeds without printing anything.
+: > "${tmp}/empty.json"
+
+###############################################################################
+#
+# Checks
+#
+
+# The accounts that were queried through aws-session, in order.  The
+# caller's own account is queried directly: its row in the table
+# shows that.
+queried()
+{
+    sed -n 's/^aws-session -q -a \([0-9]*\) .*/\1/p' "${tmp}/aws.log" |
+    tr '\n' ' ' |
+    sed 's/ $//'
+}
+
+check_queried()
+{
+    local got
+    got="$(queried)"
+    if [ "${got}" != "${1}" ]
+    then
+	fail "${2}: queried \"${got}\", expected \"${1}\""
+    fi
+}
+
+# Write the expected table: the stub answers with the same instance
+# for every account, so there is one row per account queried.
+table()
+{
+    local account
+    {
+	echo 'ACCOUNT INSTANCE NAME TYPE STATE AZ'
+	for account
+	do
+	    echo "${account} i-0123456789abcdef0 web t3.micro running" \
+		'eu-north-1a'
+	done
+    } > "${tmp}/expected"
+}
+
+name='accounts with State ACTIVE are queried'
+run 2.29.0 state instances
+check_rc 0 "${name}"
+check_empty err "${name}"
+table Main Website
+check_table "${name}"
+check_queried '222222222222' "${name}"
+pass "${name}"
+
+name='State wins over Status when both are returned'
+run 2.29.0 both instances
+check_rc 0 "${name}"
+check_empty err "${name}"
+table Main Website
+check_table "${name}"
+check_queried '222222222222' "${name}"
+pass "${name}"
+
+name='an older CLI falls back to Status'
+run 2.23.6 status instances
+check_rc 0 "${name}"
+check_empty err "${name}"
+table Main Website Old
+check_table "${name}"
+check_queried '222222222222 333333333333' "${name}"
+pass "${name}"
+
+name='Status is used when State is missing, whatever the CLI version'
+run 2.31.0 status instances
+check_rc 0 "${name}"
+check_empty err "${name}"
+table Main Website Old
+check_table "${name}"
+check_queried '222222222222 333333333333' "${name}"
+pass "${name}"
+
+name='State is used when present, whatever the CLI version'
+run 2.23.6 both instances
+check_rc 0 "${name}"
+check_empty err "${name}"
+table Main Website
+check_table "${name}"
+check_queried '222222222222' "${name}"
+pass "${name}"
+
+name='an older CLI without Status is told to upgrade'
+run 2.9.3 neither instances
+check_rc 1 "${name}"
+check_empty out "${name}"
+check_grep 'AWS CLI 2\.29\.0 or later is required' err "${name}"
+check_grep 'found 2\.9\.3' err "${name}"
+check_queried '' "${name}"
+pass "${name}"
+
+name='a current CLI without either field is an error'
+run 2.29.0 neither instances
+check_rc 1 "${name}"
+check_empty out "${name}"
+check_grep 'neither' err "${name}"
+check_no_grep 'or later is required' err "${name}"
+check_no_grep 'No active accounts' err "${name}"
+check_queried '' "${name}"
+pass "${name}"
+
+name='one account without either field is an error'
+run 2.29.0 mixed instances
+check_rc 1 "${name}"
+check_empty out "${name}"
+check_grep 'neither' err "${name}"
+check_queried '' "${name}"
+pass "${name}"
+
+# There is no such fixture, so the stub fails.
+name='a failing aws is an error'
+run 2.29.0 no-such-fixture instances
+check_rc 1 "${name}"
+check_empty out "${name}"
+check_grep 'list-accounts failed' err "${name}"
+check_no_grep 'neither' err "${name}"
+check_no_grep 'or later is required' err "${name}"
+check_no_grep 'No active accounts' err "${name}"
+check_queried '' "${name}"
+pass "${name}"
+
+name='unreadable output is not blamed on the CLI version'
+run 2.9.3 empty instances
+check_rc 1 "${name}"
+check_empty out "${name}"
+check_grep 'Cannot read the output' err "${name}"
+check_no_grep 'neither' err "${name}"
+check_no_grep 'or later is required' err "${name}"
+check_queried '' "${name}"
+pass "${name}"
+
+echo 'all tests passed'

@@ -46,8 +46,9 @@ PROG="${0##*/}"
 AWS_DEFAULT_OUTPUT=json
 export AWS_DEFAULT_OUTPUT
 
-# Minimum AWS CLI version that returns the account State field; the
-# older Status field is retired on 2026-09-09.
+# Minimum AWS CLI version that returns the account State field.  An
+# older one gets by on the Status field for as long as AWS returns it:
+# its retirement was announced for 2026-09-09.
 AWS_MIN_VERSION=2.29.0
 
 die()
@@ -111,6 +112,27 @@ check_aws_version()
 	"account State field (found ${version})"
 }
 
+# Every account must carry its state: State, or failing that the older
+# Status.  With neither, an old AWS CLI is the likely reason.
+check_account_state()
+{
+    local rc
+
+    # jq -e exits 1 when the answer is false; anything else above 0
+    # means that it could not read the accounts at all.
+    rc=0
+    printf '%s\n' "${1}" |
+    jq -e '.Accounts | all(.State // .Status)' > /dev/null ||
+    rc=${?}
+    case "${rc}" in
+    0)	return 0;;
+    1)	;;
+    *)	die 'Cannot read the output of aws organizations list-accounts';;
+    esac
+    check_aws_version
+    die 'An account has neither the State nor the Status field'
+}
+
 run_in_account()
 {
     local account
@@ -128,10 +150,16 @@ run_in_account()
 
 list_accounts()
 {
-    aws organizations list-accounts |
+    local accounts
+
+    accounts="$(aws organizations list-accounts)" ||
+    die 'aws organizations list-accounts failed'
+    check_account_state "${accounts}"
+
+    printf '%s\n' "${accounts}" |
     jq -r '
 	.Accounts[]
-	| select(.State == "ACTIVE")
+	| select((.State // .Status) == "ACTIVE")
 	| [.Id, .Name]
 	| join("\t")
     '
@@ -237,8 +265,6 @@ esac
 command -v aws > /dev/null || die 'aws is required'
 command -v aws-session > /dev/null || die 'aws-session is required'
 command -v jq > /dev/null || die 'jq is required'
-
-check_aws_version
 
 own_account="$(aws sts get-caller-identity | jq -r .Account)"
 [ -n "${own_account}" ] || die 'Cannot determine caller identity!'
