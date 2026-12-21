@@ -112,7 +112,7 @@ usage()
 {
     cat <<EOF
 Usage:	${PROG} [-hnqv] [-p profile] [-s store] add old-path new-path
-	${PROG} [-hqv]  [-p profile] [-s store] ls
+	${PROG} [-chqv] [-p profile] [-s store] ls
 	${PROG} [-hnqv] [-p profile] [-s store] rm old-path
 
 Maintain the redirect table of a CDN-fronted site.  A request for
@@ -128,11 +128,13 @@ Subcommands:
 
     add		Add a redirect.  Refuses to replace an existing
 		entry -- rm it first.
-    ls, list	List all redirects.
+    ls, list	List all redirects, as a table or as CSV (-c).
     rm, remove	Remove a redirect.
 
 Options:
 
+    -c	CSV.  Make ls print comma-separated values, each one
+	in double quotes, under a header row.
     -h	Show this help.
     -n	No-op.  Print but do not execute state-changing AWS calls.
     -p	AWS profile (overrides AWS_PROFILE from the environment).
@@ -155,6 +157,7 @@ EOF
 set -e
 set -u
 
+csv=false
 noop=false
 quiet=false
 verbose=false
@@ -169,9 +172,10 @@ case "${cdn_profile:-}" in
 *)  export AWS_PROFILE="${cdn_profile}";;
 esac
 
-while getopts hnp:qs:v opt
+while getopts chnp:qs:v opt
 do
     case "${opt}" in
+    c)	csv=true;;
     h)	usage; exit 0;;
     n)	noop=true;;
     p)	export AWS_PROFILE="${OPTARG}";;
@@ -204,6 +208,10 @@ add)
 	usage 1>&2
 	exit 2
     fi
+    if ${csv}
+    then
+	die '-c is not meaningful with add (no table to print)'
+    fi
     old="${1}"
     new="${2}"
     check_path "${old}"
@@ -230,6 +238,10 @@ rm)
 	usage 1>&2
 	exit 2
     fi
+    if ${csv}
+    then
+	die '-c is not meaningful with rm (no table to print)'
+    fi
     old="${1}"
     check_path "${old}"
     ;;
@@ -250,7 +262,7 @@ command -v aws > /dev/null ||
 die 'aws CLI is required'
 command -v jq > /dev/null ||
 die 'jq is required'
-if [ "${mode}" = ls ]
+if [ "${mode}" = ls ] && ! ${csv}
 then
     command -v column > /dev/null ||
     die 'column is required'
@@ -315,18 +327,40 @@ lookup()
 case "${mode}" in
 ls)
     items=$(always aws cloudfront-keyvaluestore list-keys --kvs-arn "${kvs_arn}")
-    {
-	echo 'FROM TO'
-	printf '%s\n' "${items}" |
-	jq -r '
-	    .Items // []
-	    | sort_by(.Key)
-	    | .[]
-	    | [.Key, .Value]
-	    | join(" ")
-	'
-    } |
-    column -t
+    if ${csv}
+    then
+	# Paths may hold commas and double quotes, so every value
+	# is quoted.  The rows are captured first, so that a failing
+	# jq (-e: also one that printed nothing) leaves no partial
+	# CSV behind.
+	rows=$(
+	    printf '%s\n' "${items}" |
+	    jq -er '
+		["FROM", "TO"],
+		(
+		    .Items // []
+		    | sort_by(.Key)
+		    | .[]
+		    | [.Key, .Value]
+		)
+		| @csv
+	    '
+	)
+	printf '%s\n' "${rows}"
+    else
+	{
+	    echo 'FROM TO'
+	    printf '%s\n' "${items}" |
+	    jq -r '
+		.Items // []
+		| sort_by(.Key)
+		| .[]
+		| [.Key, .Value]
+		| join(" ")
+	    '
+	} |
+	column -t
+    fi
     ;;
 add)
     rc=0

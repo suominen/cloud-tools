@@ -1,0 +1,385 @@
+#!/bin/sh
+#
+# Test cdn-redirect with aws replaced by a stub: ls must print the
+# redirect table, or the same rows as CSV with -c.
+#
+# 20261221  Kimmo Suominen
+#
+
+# local is supported by both NetBSD sh and dash, the portability targets.
+# shellcheck disable=SC3043
+
+set -eu
+
+PATH=/usr/local/bin:/opt/local/bin:/usr/pkg/bin:/bin:/usr/bin
+export PATH
+
+# A CDPATH would make cd print the directory it found.
+unset CDPATH
+
+PROG="${0##*/}"
+
+die()
+{
+    echo "${PROG}: ${*}" 1>&2
+    exit 1
+}
+
+usage()
+{
+    cat <<EOF
+Usage:	${PROG} [-h]
+
+Test the cdn-redirect script in the parent directory.  Prints one
+"ok" line per passed check and stops at the first failed one.
+EOF
+}
+
+while getopts h opt
+do
+    case "${opt}" in
+    h)	usage; exit 0;;
+    *)	usage 1>&2; exit 2;;
+    esac
+done
+shift $((OPTIND - 1))
+
+if [ ${#} -ne 0 ]
+then
+    usage 1>&2
+    exit 2
+fi
+
+top=$(cd "$(dirname "${0}")/.." && pwd)
+SCRIPT="${top}/cdn-redirect"
+
+if [ ! -x "${SCRIPT}" ]
+then
+    die "not executable: ${SCRIPT}"
+fi
+
+# The script needs these as well, but could not say so in a way the
+# checks below would report clearly.
+command -v column > /dev/null ||
+die 'column is required'
+command -v jq > /dev/null ||
+die 'jq is required'
+
+# A trap that only cleaned up would let the script carry on after
+# the signal, so the signals exit and the EXIT trap cleans up.
+tmp=$(mktemp -d)
+trap 'rm -rf "${tmp}"' EXIT
+trap 'exit 1' INT TERM HUP
+
+# Should the script ever get past the stub to the real aws, leave
+# that one without a profile, credentials or metadata service.
+unset AWS_PROFILE AWS_DEFAULT_PROFILE AWS_ACCESS_KEY_ID \
+    AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+
+###############################################################################
+#
+# Helpers
+#
+
+pass()
+{
+    echo "ok - ${*}"
+}
+
+fail()
+{
+    local f
+    echo "not ok - ${*}" 1>&2
+    for f in out err cmd.log
+    do
+	echo "--- ${f}" 1>&2
+	cat "${tmp}/${f}" 1>&2
+    done
+    exit 1
+}
+
+# Run the script with the stubs first on its PATH: the script builds
+# its PATH from HOME.  The first argument is the list-keys fixture
+# the stub aws answers with.  Leaves the exit status in rc.
+run()
+{
+    local items
+    items="${1}"
+    shift
+
+    : > "${tmp}/cmd.log"
+    rc=0
+    HOME="${tmp}/home" \
+    AWS_CONFIG_FILE=/dev/null \
+    AWS_SHARED_CREDENTIALS_FILE=/dev/null \
+    AWS_EC2_METADATA_DISABLED=true \
+    TEST_LOG="${tmp}/cmd.log" \
+    TEST_ITEMS="${tmp}/${items}.json" \
+    "${SCRIPT}" "${@}" > "${tmp}/out" 2> "${tmp}/err" < /dev/null ||
+    rc=${?}
+}
+
+check_rc()
+{
+    if [ "${rc}" -ne "${1}" ]
+    then
+	fail "${2}: exit status ${rc}, expected ${1}"
+    fi
+}
+
+check_empty()
+{
+    if [ -s "${tmp}/${1}" ]
+    then
+	fail "${2}: ${1} is not empty"
+    fi
+}
+
+check_grep()
+{
+    if ! grep -q -e "${1}" "${tmp}/${2}"
+    then
+	fail "${3}: no \"${1}\" in ${2}"
+    fi
+}
+
+check_no_grep()
+{
+    if grep -q -e "${1}" "${tmp}/${2}"
+    then
+	fail "${3}: unexpected \"${1}\" in ${2}"
+    fi
+}
+
+# A failed listing: not a usage error, and one that got as far as
+# asking for the keys.  The status is that of aws or jq.
+check_ls_failed()
+{
+    if [ "${rc}" -eq 0 ]
+    then
+	fail "${1}: exit status 0"
+    fi
+    check_empty out "${1}"
+    check_no_grep '^Usage:' err "${1}"
+    check_grep '^aws cloudfront-keyvaluestore list-keys ' cmd.log "${1}"
+}
+
+# Compare stdout byte for byte with ${tmp}/expected.
+check_output()
+{
+    if ! cmp -s "${tmp}/expected" "${tmp}/out"
+    then
+	diff "${tmp}/expected" "${tmp}/out" 1>&2 || :
+	fail "${1}: unexpected output"
+    fi
+}
+
+# Compare stdout with the table in ${tmp}/expected.  Column padding
+# is squeezed first: its width is the business of column(1).
+check_table()
+{
+    sed -e 's/  */ /g' -e 's/ *$//' "${tmp}/out" > "${tmp}/actual"
+    if ! cmp -s "${tmp}/expected" "${tmp}/actual"
+    then
+	diff "${tmp}/expected" "${tmp}/actual" 1>&2 || :
+	fail "${1}: unexpected table"
+    fi
+}
+
+###############################################################################
+#
+# Fixtures
+#
+
+mkdir -p "${tmp}/home/bin/share"
+echo 'cdn_redirect_store=redirects' > "${tmp}/home/.cloud-tools.rc"
+
+cat > "${tmp}/home/bin/share/aws" <<'EOF'
+#!/bin/sh
+echo "aws ${*}" >> "${TEST_LOG}"
+arn=arn:aws:cloudfront::111111111111:key-value-store/0123
+case "${*}" in
+'cloudfront describe-key-value-store --name redirects')
+    echo "{\"KeyValueStore\": {\"ARN\": \"${arn}\"}}"
+    ;;
+"cloudfront-keyvaluestore list-keys --kvs-arn ${arn}")
+    cat "${TEST_ITEMS}"
+    ;;
+*)
+    echo "stub aws: unexpected arguments: ${*}" 1>&2
+    exit 1
+    ;;
+esac
+EOF
+
+# Log the call and hand over to the real column: the script's PATH
+# has this stub first, the PATH set here does not have it at all.
+cat > "${tmp}/home/bin/share/column" <<'EOF'
+#!/bin/sh
+echo "column ${*}" >> "${TEST_LOG}"
+PATH=/usr/local/bin:/opt/local/bin:/usr/pkg/bin:/bin:/usr/bin
+export PATH
+exec column "${@}"
+EOF
+
+chmod +x "${tmp}/home/bin/share/aws" "${tmp}/home/bin/share/column"
+
+# Out of order, with a comma in one key and double quotes in its
+# value: the characters that CSV has to quote.
+jq -n '
+    { Items: [
+	{ Key: "/b/old.pdf", Value: "/b/new.pdf" },
+	{ Key: "/a,b.pdf", Value: "/say\"hi\".pdf" },
+	{ Key: "/a/old.html", Value: "/a/new.html" }
+    ] }
+' > "${tmp}/three.json"
+
+echo '{"Items": []}' > "${tmp}/none.json"
+
+# A store that has never had a key.
+echo '{}' > "${tmp}/no-items.json"
+
+# An aws that succeeds without printing JSON.
+echo 'not json' > "${tmp}/garbage.json"
+
+# An aws that succeeds without printing anything.
+: > "${tmp}/empty.json"
+
+# A value that CSV cannot hold, sorted after a row that it can.
+jq -n '
+    { Items: [
+	{ Key: "/a/old.html", Value: "/a/new.html" },
+	{ Key: "/b/old.pdf", Value: { nested: true } }
+    ] }
+' > "${tmp}/bad-value.json"
+
+###############################################################################
+#
+# Checks
+#
+
+name='ls prints the table'
+run three ls
+check_rc 0 "${name}"
+check_empty err "${name}"
+cat > "${tmp}/expected" <<'EOF'
+FROM TO
+/a,b.pdf /say"hi".pdf
+/a/old.html /a/new.html
+/b/old.pdf /b/new.pdf
+EOF
+check_table "${name}"
+check_grep '^column -t$' cmd.log "${name}"
+pass "${name}"
+
+name='ls -c prints quoted CSV, sorted, with a header row'
+run three -c ls
+check_rc 0 "${name}"
+check_empty err "${name}"
+cat > "${tmp}/expected" <<'EOF'
+"FROM","TO"
+"/a,b.pdf","/say""hi"".pdf"
+"/a/old.html","/a/new.html"
+"/b/old.pdf","/b/new.pdf"
+EOF
+check_output "${name}"
+pass "${name}"
+
+# Only the run is checked.  That -c also lifts the requirement to
+# have column installed is not: the script's PATH always reaches the
+# real one.
+name='ls -c does not run column'
+check_no_grep '^column' cmd.log "${name}"
+pass "${name}"
+
+name='ls -c -v keeps the trace out of the CSV'
+run three -c -v ls
+check_rc 0 "${name}"
+check_output "${name}"
+check_grep '^+ aws cloudfront-keyvaluestore list-keys ' err "${name}"
+pass "${name}"
+
+name='list is ls, with -c as well'
+run three -c list
+check_rc 0 "${name}"
+check_empty err "${name}"
+check_output "${name}"
+pass "${name}"
+
+echo '"FROM","TO"' > "${tmp}/expected"
+
+name='ls -c of an empty store prints the header row'
+run none -c ls
+check_rc 0 "${name}"
+check_empty err "${name}"
+check_output "${name}"
+pass "${name}"
+
+name='ls -c of a store without Items prints the header row'
+run no-items -c ls
+check_rc 0 "${name}"
+check_empty err "${name}"
+check_output "${name}"
+pass "${name}"
+
+# There is no such fixture, so the stub fails.
+name='ls -c prints nothing when aws fails'
+run no-such-fixture -c ls
+check_ls_failed "${name}"
+pass "${name}"
+
+name='ls -c prints nothing when the answer is not JSON'
+run garbage -c ls
+check_ls_failed "${name}"
+pass "${name}"
+
+name='ls -c prints nothing when aws prints nothing'
+run empty -c ls
+check_ls_failed "${name}"
+pass "${name}"
+
+name='ls -c prints no rows ahead of one it cannot print'
+run bad-value -c ls
+check_ls_failed "${name}"
+pass "${name}"
+
+name='-c with add is refused before any AWS call'
+run three -c add /old /new
+check_rc 1 "${name}"
+check_empty out "${name}"
+check_grep '-c is not meaningful with add' err "${name}"
+check_empty cmd.log "${name}"
+pass "${name}"
+
+name='-c with rm is refused before any AWS call'
+run three -c rm /old
+check_rc 1 "${name}"
+check_empty out "${name}"
+check_grep '-c is not meaningful with rm' err "${name}"
+check_empty cmd.log "${name}"
+pass "${name}"
+
+name='-c with remove is refused as rm'
+run three -c remove /old
+check_rc 1 "${name}"
+check_empty out "${name}"
+check_grep '-c is not meaningful with rm' err "${name}"
+check_empty cmd.log "${name}"
+pass "${name}"
+
+name='an argument to ls -c is a usage error'
+run three -c ls extra
+check_rc 2 "${name}"
+check_empty out "${name}"
+check_grep '^Usage:' err "${name}"
+check_empty cmd.log "${name}"
+pass "${name}"
+
+name='the usage message documents -c'
+run three -h
+check_rc 0 "${name}"
+check_grep '\[-chqv\].* ls$' out "${name}"
+check_grep '^    -c	' out "${name}"
+pass "${name}"
+
+echo 'all tests passed'
