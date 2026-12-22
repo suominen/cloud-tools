@@ -327,12 +327,13 @@ lookup()
 case "${mode}" in
 ls)
     items=$(always aws cloudfront-keyvaluestore list-keys --kvs-arn "${kvs_arn}")
+    # In both forms the rows are captured first, so that a failing
+    # jq (-e: also one that printed nothing) leaves no partial
+    # output behind.
     if ${csv}
     then
 	# Paths may hold commas and double quotes, so every value
-	# is quoted.  The rows are captured first, so that a failing
-	# jq (-e: also one that printed nothing) leaves no partial
-	# CSV behind.
+	# is quoted.
 	rows=$(
 	    printf '%s\n' "${items}" |
 	    jq -er '
@@ -345,20 +346,25 @@ ls)
 		)
 		| @csv
 	    '
-	)
+	) ||
+	die "cannot read the redirects in ${store}"
 	printf '%s\n' "${rows}"
     else
-	{
-	    echo 'FROM TO'
+	rows=$(
 	    printf '%s\n' "${items}" |
-	    jq -r '
-		.Items // []
-		| sort_by(.Key)
-		| .[]
-		| [.Key, .Value]
-		| join(" ")
+	    jq -er '
+		"FROM TO",
+		(
+		    .Items // []
+		    | sort_by(.Key)
+		    | .[]
+		    | [.Key, .Value]
+		    | join(" ")
+		)
 	    '
-	} |
+	) ||
+	die "cannot read the redirects in ${store}"
+	printf '%s\n' "${rows}" |
 	column -t
     fi
     ;;

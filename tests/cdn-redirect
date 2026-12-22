@@ -331,16 +331,64 @@ pass "${name}"
 name='ls -c prints nothing when the answer is not JSON'
 run garbage -c ls
 check_ls_failed "${name}"
+check_rc 1 "${name}"
+check_grep 'cannot read the redirects in redirects' err "${name}"
 pass "${name}"
 
 name='ls -c prints nothing when aws prints nothing'
 run empty -c ls
 check_ls_failed "${name}"
+check_rc 1 "${name}"
+check_grep 'cannot read the redirects in redirects' err "${name}"
 pass "${name}"
 
 name='ls -c prints no rows ahead of one it cannot print'
 run bad-value -c ls
 check_ls_failed "${name}"
+check_rc 1 "${name}"
+check_grep 'cannot read the redirects in redirects' err "${name}"
+pass "${name}"
+
+echo 'FROM TO' > "${tmp}/expected"
+
+name='ls of an empty store prints the header row'
+run none ls
+check_rc 0 "${name}"
+check_empty err "${name}"
+check_table "${name}"
+pass "${name}"
+
+name='ls of a store without Items prints the header row'
+run no-items ls
+check_rc 0 "${name}"
+check_empty err "${name}"
+check_table "${name}"
+pass "${name}"
+
+name='ls prints nothing when aws fails'
+run no-such-fixture ls
+check_ls_failed "${name}"
+pass "${name}"
+
+name='ls prints nothing when the answer is not JSON'
+run garbage ls
+check_ls_failed "${name}"
+check_rc 1 "${name}"
+check_grep 'cannot read the redirects in redirects' err "${name}"
+pass "${name}"
+
+name='ls prints nothing when aws prints nothing'
+run empty ls
+check_ls_failed "${name}"
+check_rc 1 "${name}"
+check_grep 'cannot read the redirects in redirects' err "${name}"
+pass "${name}"
+
+name='ls prints no rows ahead of one it cannot print'
+run bad-value ls
+check_ls_failed "${name}"
+check_rc 1 "${name}"
+check_grep 'cannot read the redirects in redirects' err "${name}"
 pass "${name}"
 
 name='-c with add is refused before any AWS call'
